@@ -7,6 +7,9 @@
   montaj.py cut   АТЫ              кесу.json өзгергеннен кейін қайта кесу
   montaj.py board АТЫ              раскадровка -> Раскадровка/
   montaj.py render АТЫ [--draft]   дайын видео -> Дайын/
+  montaj.py cover АТЫ              мұқаба
+  montaj.py cutout ВИДЕО [--clear] адамды фоннан қию
+  montaj.py join ШЫҒЫС А Б ...     видеоларды біріктіру
 
 Жұмыс файлдары: .montaj/АТЫ/  (сөздер.json, кесу.json, жоспар.json, base.mp4)
 жоспар.json ішіндегі уақыт — кесілгеннен КЕЙІНГІ видеоның секунды.
@@ -21,7 +24,14 @@ W, H, FPS = 1080, 1920, 30
 SAFE = (165, 154, 915, 1536)
 VIDEO = {'.mp4', '.mov', '.m4v'}
 STYLE_DIR = ROOT / 'Стильдер'                           # әр стиль — бөлек папка: стиль.json + паспорт.md + үлгілер
-STYLES = {f.parent.name: json.loads(f.read_text('utf-8')) for f in sorted(STYLE_DIR.glob('*/стиль.json'))}
+STYLES = {'жай': {'font': 'Montserrat.ttf', 'wght': 700, 'size': 58, 'color': '#FFFFFF', 'accent': '#FFFFFF', 'plate': None}}   # стиль таңдалмаса
+STYLES |= {f.parent.name: json.loads(f.read_text('utf-8')) for f in sorted(STYLE_DIR.glob('*/стиль.json'))}
+
+
+IMG = {'.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'}
+try:                                                     # айфонның HEIC суреттері
+    import pillow_heif; pillow_heif.register_heif_opener()
+except ImportError: pass
 
 
 def run(cmd, **k):
@@ -169,18 +179,22 @@ def do_cut(name):
         L = e - s
         f.append('[p%d]trim=%.4f:%.4f,setpts=PTS-STARTPTS[v%d]' % (i, s, e, i))
         f.append('[q%d]atrim=%.4f:%.4f,asetpts=PTS-STARTPTS,afade=t=in:d=0.012,afade=t=out:st=%.4f:d=0.012[a%d]' % (i, s, e, max(0, L - 0.012), i))
-    f.append(''.join('[v%d][a%d]' % (i, i) for i in range(n)) + 'concat=n=%d:v=1:a=1[v][a]' % n)
-    run(['ffmpeg', '-nostdin', '-y', '-i', src, '-filter_complex', ';'.join(f), '-map', '[v]', '-map', '[a]',
+    sp = m.get('speed', 1)
+    f.append(''.join('[v%d][a%d]' % (i, i) for i in range(n)) + 'concat=n=%d:v=1:a=1[v0x][a0x]' % n)
+    f.append('[v0x]setpts=PTS/%s,fps=%d[v];[a0x]atempo=%s[a]' % (sp, FPS, sp))
+    mute = [] if info['audio'] else ['-f', 'lavfi', '-t', '%.3f' % info['dur'], '-i', 'anullsrc=r=48000:cl=stereo']
+    if mute: f = [x.replace('[0:a]', '[1:a]') for x in f]
+    run(['ffmpeg', '-nostdin', '-y', '-i', src, *mute, '-filter_complex', ';'.join(f), '-map', '[v]', '-map', '[a]',
          *ENC, '-c:a', 'pcm_s16le', d / 'base.mov'])
     words = []
     for w in m['words']:
         mid = (w['s'] + w['e']) / 2
         # Паузаға түскен сөз жоғалмайды; тек әдейі алынған бөліктің ("алу") сөздері кетеді.
         if not any(c[0] <= mid <= c[1] and (c + ['алу'])[2] != 'пауза' for c in cuts):
-            s, e = to_out(w['s'], kp), to_out(w['e'], kp)
+            s, e = to_out(w['s'], kp) / sp, to_out(w['e'], kp) / sp
             words.append(dict(w, s=round(s, 3), e=round(max(e, s + 0.06), 3)))
-    make_plan(name, words, sum(e - s for s, e in kp))
-    print('Кесілді: %.1f с -> %.1f с, бөлік: %d' % (info['dur'], sum(e - s for s, e in kp), n))
+    make_plan(name, words, sum(e - s for s, e in kp) / sp)
+    print('Кесілді: %.1f с -> %.1f с, бөлік: %d' % (info['dur'], sum(e - s for s, e in kp) / sp, n))
 
 
 def make_plan(name, words, dur):
@@ -190,7 +204,7 @@ def make_plan(name, words, dur):
     subs, cur = [], []
     def flush():
         if cur:
-            subs.append({'s': cur[0]['s'], 'e': cur[-1]['e'], 'text': ' '.join(('*%s*' % w['w']) if w.get('a') else w['w'] for w in cur)})
+            subs.append({'s': cur[0]['s'], 'e': cur[-1]['e'], 'w': [round(x['s'], 2) for x in cur], 'text': ' '.join(('*%s*' % w['w']) if w.get('a') else w['w'] for w in cur)})
             cur.clear()
     for i, w in enumerate(words):
         if cur and (w['s'] - cur[-1]['e'] > 0.5 or len(cur) >= 4 or len(' '.join(x['w'] for x in cur) + w['w']) > 22): flush()
@@ -200,7 +214,7 @@ def make_plan(name, words, dur):
     for a, b in zip(subs, subs[1:]):
         a['e'] = round(b['s'] if b['s'] - a['e'] < 0.5 else a['e'] + 0.2, 3)
     if old: save(d / 'жоспар.алдыңғы.json', old)
-    save(d / 'жоспар.json', {'style': old.get('style', 'тыныш'), 'dur': round(dur, 3), 'sub_y': old.get('sub_y', 1400),
+    save(d / 'жоспар.json', {**old, 'style': old.get('style', 'жай'), 'dur': round(dur, 3), 'sub_y': old.get('sub_y', 1400),
                              'subs': subs, 'items': old.get('items', []), 'music': old.get('music')})
     if old.get('items'): print('НАЗАР: кесу өзгерді, items уақытын қайта тексер.')
 
@@ -494,11 +508,12 @@ def rounded(im, r):
 
 class Clip:
     """Видео вставка: керек кадрды ретімен оқиды."""
-    def __init__(self, path, w, h, start, dur):
+    def __init__(self, path, w, h, start, dur, loop=False):
         self.w, self.h, self.i, self.last = w, h, -1, None
         info = probe(path)
         f = vf(info).split('scale=')[0] + 'scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=rgb24' % (w, h, w, h, FPS)
-        self.p = subprocess.Popen(['ffmpeg', '-nostdin', '-v', 'quiet', '-ss', str(start), '-t', str(dur + 0.2), '-i', str(path),
+        if loop: start = start % max(0.1, info['dur'])
+        self.p = subprocess.Popen(['ffmpeg', '-nostdin', '-v', 'quiet', *(['-stream_loop', '-1'] if loop else []), '-ss', str(start), '-t', str(dur + 0.2), '-i', str(path),
                                    '-vf', f, '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
 
     def frame(self, i):
@@ -623,9 +638,13 @@ def build(plan):
         elif kind == 'пікірлер': L.extend(bubbles(it, it.get('style', st)))
         elif kind == 'теру': L.append(typing(it, it.get('style', st)))
         elif kind == 'контур': L.append(dict(it, x=0, y=0, box=None, what='контур', z=5, contour=True))
-        elif kind in ('бет', 'стикер'):
+        elif kind == 'зум': L.append(dict(it, x=0, y=0, box=None, what='зум', z=-1.5, base='зум', cx=it.get('x', W / 2), cy=it.get('y', 800)))
+        elif kind == 'бұлдыр': L.append(dict(it, bx=it['x'], by=it['y'], x=0, y=0, box=None, what='бұлдыр', z=1.4, blurbox=True))
+        elif kind == 'ауада': L.append(air(it, it.get('style', st)))
+        elif kind == 'фон' and it.get('bg', 'бұлдыр') == 'бұлдыр': L.append(dict(it, bg='бұлдыр', x=0, y=0, box=None, what='фон', z=-3, base='фон', cx=0, cy=0))
+        elif kind in ('бет', 'стикер', 'фон'):
             bg = it.get('bg', '#FFFFFF')
-            r = dict(it, x=0, y=0, box=None, what=kind, z=-2, base=kind, cx=it.get('x', W / 2), cy=it.get('y', 860))
+            r = dict(it, x=0, y=0, box=None, what=kind, z=-3 if kind == 'фон' else -2, base=kind, cx=it.get('x', W / 2), cy=it.get('y', 860))
             if isinstance(bg, list): r['tall'] = grid(bg)
             elif not bg.startswith('#'):
                 q = ROOT / bg
@@ -647,7 +666,7 @@ def build(plan):
             L.append(dict(s=it['s'], e=it['e'], x=x, y=y, img=im, box=(x, y, x + w, y + h), what='артында «%s»' % it['text'], z=-1, behind=True))
         elif kind == 'қабырға':
             L.append(dict(wall(it, it.get('style', st)), behind=bool(it.get('person'))))
-        else: sys.exit('Белгісіз түр: %s (жазу, вставка, артында, қабырға, шеңбер, бет, стикер, таспа, карточка, пікірлер, теру, контур)' % kind)
+        else: sys.exit('Белгісіз түр: %s (жазу, вставка, артында, қабырға, шеңбер, бет, стикер, таспа, карточка, пікірлер, теру, контур, фон, зум, бұлдыр, ауада)' % kind)
     sub = '_sub'; STYLES[sub] = dict(STYLES[st], **STYLES[st].get('sub', {})); FROM[sub] = st
     for s in plan['subs'] if plan.get('show_subs', True) else []:
         busy = [q for q in plan['items'] if q['type'] in ('жазу', 'бет', 'стикер', 'карточка', 'таспа') and min(q['e'], s['e']) - max(q['s'], s['s']) > 0.4 * (s['e'] - s['s'])]
@@ -657,11 +676,76 @@ def build(plan):
             pv = [q['e'] for q in plan['items'] if q['type'] in ('жазу', 'бет', 'стикер') and q['s'] <= s['s'] < q['e'] < s['e']]
             s = dict(s, s=max([s['s'], *pv]), e=min([s['e'], *nx]))
             if s['e'] - s['s'] < 0.5: continue
+        if plan.get('sub_hl'): L.extend(spoken(s, sub, plan)); continue
         im, pad = text_image(s['text'], sub, max_w=plan.get('sub_w', SAFE[2] - SAFE[0]))
         if STYLES[sub].get('pill'): im = pill(im, pad, STYLES[sub]['pill'], 10, 16, 4)
         x, y = int(plan.get('sub_x', W / 2) - im.width / 2), int(plan['sub_y'] - im.height / 2)
         L.append(dict(s=s['s'], e=s['e'], x=x, y=y, img=im, box=(x + pad, y + pad, x + im.width - pad, y + im.height - pad), what='субтитр «%s»' % s['text'], z=3, sub=True))
     return sorted(L, key=lambda l: l['z'])
+
+
+def spoken(s, sub, plan):
+    """Субтитр: айтылып жатқан сөз түсін өзгертеді."""
+    key = '_сөз'; hl = plan['sub_hl'] if isinstance(plan['sub_hl'], str) else '#FFE14D'
+    STYLES[key] = dict(STYLES[sub], accent=hl, accent_font=None, accent_wght=None, accent_tracking=STYLES[sub].get('tracking', 0), plate=None); FROM[key] = FROM[sub]
+    lines = [q.replace('*', '').split() for q in s['text'].split('|')]; n = sum(map(len, lines)); out = []
+    ts = s.get('w') or []
+    if len(ts) != n: ts = [s['s'] + (s['e'] - s['s']) * i / n for i in range(n)]
+    ts = [s['s'], *ts[1:], s['e']]
+    for i in range(n):
+        if ts[i + 1] <= ts[i]: continue
+        k = -1; rows = []
+        for l in lines:
+            row = []
+            for w in l: k += 1; row.append('*%s*' % w if k == i else w)
+            rows.append(' '.join(row))
+        im, pad = text_image('|'.join(rows), key, max_w=plan.get('sub_w', SAFE[2] - SAFE[0]))
+        if STYLES[sub].get('pill'): im = pill(im, pad, STYLES[sub]['pill'], 10, 16, 4)
+        x, y = int(plan.get('sub_x', W / 2) - im.width / 2), int(plan['sub_y'] - im.height / 2)
+        out.append(dict(s=ts[i], e=ts[i + 1], x=x, y=y, img=im, box=(x + pad, y + pad, x + im.width - pad, y + im.height - pad), what='субтитр «%s»' % s['text'], z=3, sub=True, inst=i > 0))
+    return out
+
+
+def air(it, style):
+    """Ауадағы жазу: қабат дайындалады, орнын air_track есептейді."""
+    im, pad = text_image(it['text'], style, it.get('size', 130), max_w=it.get('w', 750), color=it.get('color'))
+    x, y = int(it.get('x', W / 2) - im.width / 2), int(it.get('y', 420) - im.height / 2)
+    return dict(s=it['s'], e=it['e'], x=0, y=0, air=dict(it), art=im, at=(x, y), box=None, what='ауада «%s»' % it['text'], z=0.6, behind=it.get('person', True),
+                abox=(x + pad, y + pad, x + im.width - pad, y + im.height - pad))
+
+
+def air_track(d, L, matte):
+    """Камераның қозғалысын бақылау. Нәтижесі сақталады, екінші рет есептелмейді."""
+    import cv2, hashlib, numpy as np
+    from PIL import Image
+    import aua
+    base = d / 'base.mov'
+    for l in L:
+        if 'air' not in l: continue
+        s, e = l['s'], l['e']
+        if e - s > 20: sys.exit('Ауадағы жазу 20 секундтан ұзақ болмасын')
+        key = hashlib.md5(('%s|%s|%s|%s|%s' % (s, e, l['air'].get('t'), l['abox'], base.stat().st_mtime)).encode()).hexdigest()[:10]
+        cache = d / ('ауада_%s.npy' % key)
+        if cache.exists(): Hs = np.load(cache)
+        else:
+            tw, th = 540, 960
+            p = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-ss', '%.3f' % s, '-t', '%.3f' % (e - s), '-i', str(base), '-vf', 'scale=%d:%d' % (tw, th), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True).stdout
+            F = np.frombuffer(p, np.uint8).reshape(-1, th, tw, 3); G, free, m = [], [], None
+            for i, f in enumerate(F):
+                G.append(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY))
+                if i % 3 == 0: m = np.where(cv2.dilate(cv2.resize(matte(f, 'ауа')[..., 0], (tw, th)), np.ones((25, 25), np.uint8)) > .08, 0, 255).astype(np.uint8)
+                free.append(m)
+            matte.reset()
+            a = min(len(F) - 1, max(0, round((l['air'].get('t', s) - s) * FPS))); b = l['abox']; box = np.float32([[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]) / 2
+            Hs, lost = aua.track(G, free, a, ((b[0] + b[2]) / 4, (b[1] + b[3]) / 4))
+            if lost > len(F) * .1: print('НАЗАР: ауадағы жазуды ұстау қиын (%d/%d кадр): фонда зат аз немесе камера тез.' % (lost, len(F)))
+            S = np.diag([2, 2, 1.]); Hs = np.array([S @ H @ np.linalg.inv(S) for H in aua.smooth(Hs, box)]); np.save(cache, Hs)
+        art = np.asarray(l['art']).astype(np.float32); art = art.copy(); art[..., :3] *= art[..., 3:] / 255
+        def fn(dt, Hs=Hs, art=art, at=l['at']):
+            M = Hs[min(len(Hs) - 1, max(0, int(dt * FPS + 1e-6)))] @ np.array([[1, 0, at[0]], [0, 1, at[1]], [0, 0, 1.]])
+            o = cv2.warpPerspective(art, M, (W, H), flags=cv2.INTER_LINEAR); al = o[..., 3:]; o[..., :3] = np.where(al > 0, o[..., :3] * 255 / np.maximum(al, 1), 0)
+            return Image.fromarray(o.clip(0, 255).astype(np.uint8))
+        l['fn'] = fn
 
 
 FADE = 0.8                                               # бәрі жұмсақ бұлдырдан аныққа шығады
@@ -674,7 +758,8 @@ def put(fr, l, t):
     if not l['s'] <= t < l['e']: return
     a = 1.0
     blur = 0
-    if l.get('sub'):
+    if l.get('inst'): pass
+    elif l.get('sub'):
         k = min(1, (t - l['s'] + 1 / FPS) / min(0.3, (l['e'] - l['s']) * 0.3)); a, blur = k, round((1 - k) * 8)
     else:
         k = min(1, (t - l['s'] + 1 / FPS) / (0.35 if l.get('quick') else min(FADE, (l['e'] - l['s']) * 0.35))); k = 1 - (1 - k) ** 2
@@ -726,15 +811,21 @@ class Matte:
         self.s = ort.InferenceSession(str(m), providers=['CPUExecutionProvider']); self.reset()
 
     def reset(self):
-        import numpy as np
-        self.rec = [np.zeros((1, 1, 1, 1), np.float32)] * 4
+        self.rec = {}
 
-    def __call__(self, fr):
+    def __call__(self, fr, key='fx'):
         import cv2, numpy as np
         x = cv2.resize(fr, (720, 1280), interpolation=cv2.INTER_AREA).astype(np.float32).transpose(2, 0, 1)[None] / 255
-        r = self.s.run(None, dict(zip(['src', 'r1i', 'r2i', 'r3i', 'r4i', 'downsample_ratio'], [x, *self.rec, np.array([0.375], np.float32)])))
-        self.rec = r[2:]
+        r = self.s.run(None, dict(zip(['src', 'r1i', 'r2i', 'r3i', 'r4i', 'downsample_ratio'], [x, *self.rec.get(key, [np.zeros((1, 1, 1, 1), np.float32)] * 4), np.array([0.375], np.float32)])))
+        self.rec[key] = r[2:]; self.fgr = r[0][0]
         return cv2.resize(r[1][0, 0], (W, H), interpolation=cv2.INTER_LINEAR)[..., None]
+
+
+def person(fr, a, matte):
+    """Шаш пен шеттегі ескі фонның түсі тазаланады."""
+    import cv2, numpy as np
+    g = cv2.resize(matte.fgr.transpose(1, 2, 0), (W, H), interpolation=cv2.INTER_LINEAR) * 255
+    k = np.clip((a - .9) / .1, 0, 1); return fr * k + g * (1 - k)
 
 
 def ease(t, s, e, d=0.6):
@@ -747,18 +838,36 @@ def base_fx(fr, L, t, matte):
     import cv2, numpy as np
     for l in L:
         if not l.get('base') or not l['s'] <= t < l['e']: continue
+        if l['base'] == 'зум':                          # ақырын жақындау: x, y — қай жерге
+            z = 1 + (l.get('scale', 1.15) - 1) * ease(t, l['s'], l['e'], l.get('d', 1.2)); cx, cy = l['cx'], l['cy']
+            if z > 1.0005: fr[:] = cv2.warpAffine(fr, np.float32([[z, 0, cx * (1 - z)], [0, z, cy * (1 - z)]]), (W, H), flags=cv2.INTER_LINEAR)
+            continue
         k = ease(t, l['s'], l['e'], 0.6)
+        if l['base'] == 'фон':                          # видеоның басында және соңында фон бірден тұрады
+            if l['s'] < 0.1: k = 1.0 if t < l['e'] - 0.6 else k
+            if l['e'] >= l.get('end', 1e9) - 0.1 and t > l['s'] + 0.6: k = 1.0
+        if l['bg'] == 'бұлдыр' if l['base'] == 'фон' else False:
+            a = matte(fr, 'фон'); sm = lambda q: cv2.resize(q, (W // 4, H // 4), interpolation=cv2.INTER_AREA); b = l.get('blur', 22) / 4
+            m = 1 - np.clip(sm(a)[..., None] * 1.15, 0, 1); q = cv2.GaussianBlur(sm(fr).astype(np.float32) * m, (0, 0), b); u = cv2.GaussianBlur(m, (0, 0), b)[..., None]
+            wide = cv2.GaussianBlur(sm(fr).astype(np.float32), (0, 0), b * 3); bg = cv2.resize(np.where(u > .02, q / np.maximum(u, .02), wide), (W, H), interpolation=cv2.INTER_CUBIC)
+            a = a * k + (1 - k); fr[:] = (fr * a + bg * (1 - a)).clip(0, 255).astype(np.uint8); continue
         if 'bgclip' in l:
             if 'clip' not in l:
-                l['clip'] = Clip(l['bgclip'], W, H, l.get('from', 0) + (t - l['s'] if l.get('seek') else 0), l['e'] - l['s']); l['off'] = int((t - l['s']) * FPS) if l.get('seek') else 0
+                l['clip'] = Clip(l['bgclip'], W, H, l.get('from', 0) + (t - l['s'] if l.get('seek') else 0), l['e'] - l['s'], loop=True); l['off'] = int((t - l['s']) * FPS) if l.get('seek') else 0
             bg = l['clip'].frame(int((t - l['s']) * FPS + 1e-6) - l['off']).astype(np.float32)
         elif 'tall' in l:
             o = int((t - l['s']) * l.get('scroll', 130)) % max(1, l['tall'].height - H); bg = np.asarray(l['tall'].crop((0, o, W, o + H))).astype(np.float32)
         elif 'bgimg' in l: bg = np.asarray(l['bgimg']).astype(np.float32)
         else: bg = np.full((H, W, 3), [int(l.get('bg', '#FFFFFF')[i:i + 2], 16) for i in (1, 3, 5)], np.float32)
         if l.get('deco'): bg = deco(bg, l, t)
+        if l['base'] == 'фон':
+            a = matte(fr, 'фон'); F = person(fr, a, matte)
+            if 'scale' in l or 'dy' in l or 'dx' in l:       # адамды жылжыту: үстелдің, ноутбуктің кесілген жері кадрдан шығып кетеді
+                z = 1 + (l.get('scale', 1) - 1) * k; M = np.float32([[z, 0, W / 2 * (1 - z) + l.get('dx', 0) * k], [0, z, 800 * (1 - z) + l.get('dy', 0) * k]])
+                a = cv2.warpAffine(a[..., 0], M, (W, H))[..., None]; F = cv2.warpAffine(F, M, (W, H), borderMode=cv2.BORDER_REPLICATE); fr[:] = cv2.warpAffine(fr, M, (W, H), borderMode=cv2.BORDER_REPLICATE)
+            fr[:] = (fr * (1 - k) + (F * a + bg * (1 - a)) * k).clip(0, 255).astype(np.uint8); continue
         if l['base'] == 'стикер':
-            a = matte(fr); z = 1 - (1 - l.get('scale', 0.8)) * k
+            a = matte(fr, 'фон'); z = 1 - (1 - l.get('scale', 0.8)) * k
             M = np.float32([[z, 0, (l['cx'] - W / 2) * k + W / 2 * (1 - z)], [0, z, (l['cy'] - 860) * k + H * (1 - z) * 0.5]])
             r = l.get('outline', 14)
             if l.get('cut'):                            # төменгі бөлігін (үстел, ноутбук) жұмсақ шеңбермен кесу
@@ -798,16 +907,36 @@ def compose(fr, L, t, matte):
         clean = fr.copy(); a = matte(clean)
         for l in back: put(fr, l, t)
         fr[:] = (fr * (1 - a) + clean * a + 0.5).astype(np.uint8)
-    elif matte and not any((l.get('base') == 'стикер' or l.get('contour')) and l['s'] <= t < l['e'] for l in L): matte.reset()
+    elif matte:
+        on = [l for l in L if l['s'] <= t < l['e']]
+        if not any(l.get('base') in ('стикер', 'фон') for l in on): matte.rec.pop('фон', None)
+        if not any(l.get('contour') for l in on): matte.rec.pop('fx', None)
     for l in L:
         if l.get('contour'):
             if l['s'] <= t < l['e']: outline(fr, l, t, matte(clean if back else fr))
+        elif l.get('blurbox'):                          # нөмір, ат, бет сияқты жерді жасыру
+            if l['s'] <= t < l['e']:
+                import cv2
+                x0, y0 = max(0, int(l['bx'] - l['w'] / 2)), max(0, int(l['by'] - l['h'] / 2)); g = fr[y0:y0 + int(l['h']), x0:x0 + int(l['w'])]
+                if g.size: g[:] = cv2.GaussianBlur(cv2.resize(cv2.resize(g, (max(1, g.shape[1] // 28), max(1, g.shape[0] // 28)), interpolation=cv2.INTER_AREA), (g.shape[1], g.shape[0]), interpolation=cv2.INTER_LINEAR), (0, 0), 10)
         elif not l.get('behind') and not l.get('base'): put(fr, l, t)
 
 
-def grab(video, t):
+def grade(plan):
+    """Түс: plan['grade'] = {brightness, contrast, saturation, warmth, lut}"""
+    g = plan.get('grade') or {}; f = []
+    if g.get('lut'): f.append("lut3d=file='%s'" % str(ROOT / g['lut']).replace("'", r"\'"))
+    if any(k in g for k in ('brightness', 'contrast', 'saturation')): f.append('eq=brightness=%s:contrast=%s:saturation=%s' % (g.get('brightness', 0), g.get('contrast', 1), g.get('saturation', 1)))
+    if g.get('warmth'): f.append('colorbalance=rm=%s:bm=%s' % (g['warmth'], -g['warmth']))
+    return ['-vf', ','.join(f)] if f else []
+
+
+def needs_matte(L): return any(l.get('behind') or l.get('base') in ('стикер', 'фон') or l.get('contour') or 'air' in l for l in L)
+
+
+def grab(video, t, fx=()):
     import numpy as np
-    b = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-ss', '%.3f' % t, '-i', str(video), '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+    b = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-ss', '%.3f' % t, '-i', str(video), *fx, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
                        capture_output=True).stdout
     return np.frombuffer(b, np.uint8).reshape(H, W, 3).copy() if len(b) == W * H * 3 else None
 
@@ -826,65 +955,125 @@ def hit(a, b):
     return a and b and a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
+def still(d, plan, L, t, matte):
+    """Бір кадр, барлық қабатымен. Қайтарады: кадр, бет орны, көрініп тұрған қабаттар."""
+    fr = grab(d / 'base.mov', min(t, plan['dur'] - 0.1), grade(plan))
+    if fr is None: return None, None, []
+    bs = [dict(l, seek=True, end=plan['dur']) for l in L if l.get('base') and l['s'] <= t < l['e']]
+    if matte:
+        matte.reset()
+        if any(l['base'] in ('стикер', 'фон') for l in bs):
+            for _ in range(3): matte(fr, 'фон')
+    base_fx(fr, bs, t, matte)
+    fc = face(fr); now = [dict(l, seek=True) for l in L if l['s'] <= t < l['e'] and not l.get('base')]
+    if matte and any(l.get('behind') or l.get('contour') for l in now):
+        for _ in range(3): matte(fr)                    # маска бірнеше кадрда тұрақтанады
+    compose(fr, now, t, matte)
+    for l in bs + now:
+        if 'clip' in l: l['clip'].p.kill()
+    return fr, fc, now
+
+
 def board(name):
     from PIL import Image, ImageDraw
     d = work(name); plan = load(d / 'жоспар.json'); L = build(plan)
     bad, noface = [], 0
-    matte = Matte() if any(l.get('behind') or l.get('base') == 'стикер' or l.get('contour') for l in L) else None
+    matte = Matte() if needs_matte(L) else None
+    air_track(d, L, matte)
     for l in L:
-        b = l['box']
+        b = l.get('abox') or l['box']
         if b and (b[0] < SAFE[0] - 1 or b[1] < SAFE[1] or b[2] > SAFE[2] + 1 or b[3] > SAFE[3]): bad.append('қауіпті аймақта: ' + l['what'])
         if l['e'] > plan['dur'] + 0.05: bad.append('видеодан ұзын: ' + l['what'])
     items = [l for l in L if not l.get('sub') and not l.get('quick')]
-    if any(l.get('base') and l['s'] < 1.5 for l in L): bad.append('видео адамнан басталуы керек: бет/стикер кейінірек')
-    ts = sorted({round((l['s'] + l['e']) / 2, 2) for l in items})
+    if any(l.get('base') in ('бет', 'стикер') and l['s'] < 1.5 for l in L): bad.append('видео адамнан басталуы керек: бет/стикер кейінірек')
+    ts = sorted({round((l['s'] + l['e']) / 2, 2) for l in items if l['e'] - l['s'] < 15})
     ts = [t for i, t in enumerate(ts) if i + 1 == len(ts) or ts[i + 1] - t > 0.7]
-    subs = [s for s in plan['subs'] if not any(abs((s['s'] + s['e']) / 2 - t) < 1.5 for t in ts)]
+    subs = [s for s in plan['subs'] if not any(abs((s['s'] + s['e']) / 2 - t) < 1.5 for t in ts)] or ([] if ts else [{'s': plan['dur'] * i / 8, 'e': plan['dur'] * (i + 1) / 8} for i in range(8)])
     need = max(0, 12 - len(ts))
     ts = sorted(ts + [round((s['s'] + s['e']) / 2, 2) for s in subs[::max(1, len(subs) // max(1, need) + 1)][:need]])
     cells = []
+    one = ROOT / 'Раскадровка' / name; shutil.rmtree(one, ignore_errors=True); one.mkdir(parents=True)
     for t in ts:
-        fr = grab(d / 'base.mov', min(t, plan['dur'] - 0.1))
+        fr, fc, now = still(d, plan, L, t, matte)
         if fr is None: bad.append('кадр оқылмады: %.1f' % t); continue
-        if matte:
-            matte.reset()
-            if any(l.get('base') == 'стикер' and l['s'] <= t < l['e'] for l in L):
-                for _ in range(3): matte(fr)
-        bs = [dict(l, seek=True) for l in L if l.get('base') and l['s'] <= t < l['e']]
-        base_fx(fr, bs, t, matte)
-        for l in bs:
-            if 'clip' in l: l['clip'].p.kill()
-        fc = face(fr); noface += fc is None
-        now = []
-        for l in L:
-            if l['s'] <= t < l['e'] and not l.get('base'):
-                if fc and not l.get('behind') and hit(l['box'], fc): bad.append('%.1f с — басқа тиіп тұр: %s' % (t, l['what']))
-                one = dict(l); one['seek'] = True
-                now.append(one)
-        if matte and any(l.get('behind') or l.get('contour') for l in now):
-            for _ in range(3): matte(fr)                # маска бірнеше кадрда тұрақтанады
-        compose(fr, now, t, matte)
-        for one in now:
-            if 'clip' in one: one['clip'].p.kill()
-        im = Image.fromarray(fr).resize((360, 640), Image.LANCZOS)
-        cells.append((t, im))
+        noface += fc is None
+        for l in now:
+            if fc and not l.get('behind') and hit(l['box'], fc): bad.append('%.1f с — басқа тиіп тұр: %s' % (t, l['what']))
+        im = Image.fromarray(fr); im.resize((540, 960), Image.LANCZOS).save(one / ('%02d.jpg' % (len(cells) + 1)), quality=82)
+        cells.append((t, im.resize((360, 640), Image.LANCZOS)))
+    save(one / 'кадрлар.json', [{'img': '%02d.jpg' % (i + 1), 'time': '%d:%04.1f' % (t // 60, t % 60), 'say': ' '.join(s['text'].replace('*', '') for s in plan['subs'] if s['s'] < t + 1.5 and s['e'] > t - 1.5)} for i, (t, _) in enumerate(cells)])
     cols = 4; rows = (len(cells) + cols - 1) // cols
-    sheet = Image.new('RGB', (cols * 380 + 20, rows * 700 + 20), '#F4F1EA'); dr = ImageDraw.Draw(sheet); f = font('тыныш', 28)
+    sheet = Image.new('RGB', (cols * 380 + 20, rows * 700 + 20), '#F4F1EA'); dr = ImageDraw.Draw(sheet); f = font('жай', 28)
     for i, (t, im) in enumerate(cells):
         x, y = 20 + i % cols * 380, 20 + i // cols * 700
         sheet.paste(im, (x, y)); dr.text((x, y + 648), '%d.  %d:%04.1f' % (i + 1, t // 60, t % 60), font=f, fill='#222222')
-    (ROOT / 'Раскадровка').mkdir(exist_ok=True)
     out = ROOT / 'Раскадровка' / (name + '.jpg'); sheet.save(out, quality=90)
-    print('Раскадровка:', out)
+    print('Раскадровка:', out); print('Әр кадр бөлек:', one)
     print('ТЕКСЕРУ: ' + ('бәрі дұрыс' if not bad else '\n - ' + '\n - '.join(dict.fromkeys(bad))))
     if noface: print('Бет табылмаған кадр: %d — көзбен қара.' % noface)
 
 
-def loud(base):
+def cover(name):
+    """Мұқаба: plan['cover'] = {"t": 2.4, "items": [...]} — item түрлері видеодағыдай, s/e керек емес."""
+    from PIL import Image
+    d = work(name); plan = load(d / 'жоспар.json'); c = plan.get('cover')
+    if not c: sys.exit('жоспар.json ішінде cover жоқ')
+    t = c['t']; one = dict(plan, subs=[], items=[dict(i, s=t - 1.5, e=t + 1.5) for i in c['items']]); L = build(one)
+    for l in L: l.pop('quick', None)
+    matte = Matte() if needs_matte(L) else None
+    air = [l for l in L if 'air' in l]
+    if air: sys.exit('Мұқабада «ауада» орнына «жазу» қолдан')
+    fr, fc, now = still(d, one, L, t, matte); out = ROOT / 'Дайын' / (name + '_мұқаба.jpg'); out.parent.mkdir(exist_ok=True)
+    if fr is None: sys.exit('Кадр оқылмады')
+    Image.fromarray(fr).save(out, quality=95); print('Мұқаба:', out)
+    for l in now:
+        b = l['box']
+        if b and (b[1] < 240 or b[3] > 1680): print('НАЗАР: профильде кесіліп қалады (240-1680 аралығы көрінеді):', l['what'])
+        if fc and not l.get('behind') and hit(b, fc): print('НАЗАР: басқа тиіп тұр:', l['what'])
+
+
+def cutout(a):
+    """Адамды фоннан қию: жасыл фон (CapCut-та бір басып алып тасталады) немесе мөлдір."""
+    import numpy as np
+    src = Path(a.video).resolve(); od = ROOT / 'Дайын'; od.mkdir(exist_ok=True); info = probe(src)
+    out = od / (src.stem + ('_мөлдір.mov' if a.clear else '_жасыл.mp4')); matte = Matte(); green = np.array([0, 255, 0], np.float32)
+    r = subprocess.Popen(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(src), '-vf', vf(info), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE)
+    enc = ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le', '-c:a', 'pcm_s16le'] if a.clear else ['-c:v', 'libx264', '-crf', '16', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart']
+    w = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba' if a.clear else 'rgb24', '-s', '%dx%d' % (W, H), '-r', str(FPS), '-i', '-', '-i', str(src), '-map', '0:v', '-map', '1:a?', *enc, str(out)], stdin=subprocess.PIPE)
+    first = True
+    while True:
+        b = r.stdout.read(W * H * 3)
+        if len(b) < W * H * 3: break
+        fr = np.frombuffer(b, np.uint8).reshape(H, W, 3)
+        if first: [matte(fr) for _ in range(3)]; first = False
+        al = matte(fr); F = person(fr, al, matte)
+        o = np.concatenate([F, al * 255], 2) if a.clear else F * al + green * (1 - al)
+        w.stdin.write(o.clip(0, 255).astype(np.uint8).tobytes())
+    w.stdin.close()
+    if w.wait() or r.wait(): sys.exit('Қию бітпеді')
+    print('Қиылды: %s | %.1f МБ' % (out, out.stat().st_size / 1e6))
+
+
+def join(a):
+    """Бірнеше видеоны біріктіру (дыбысы жоғы тыныш болып қосылады)."""
+    fs = [Path(f).resolve() for f in a.videos]; inp, f = [], []
+    for i, q in enumerate(fs):
+        info = probe(q); inp += ['-i', q]
+        f.append('[%d:v]%s,setpts=PTS-STARTPTS[v%d]' % (i, vf(info), i))
+        f.append(('[%d:a]aresample=48000,aformat=channel_layouts=stereo,apad' % i if info['audio'] else 'anullsrc=r=48000:cl=stereo') + ',atrim=0:%.3f,asetpts=PTS-STARTPTS[a%d]' % (info['dur'], i))
+    f.append(''.join('[v%d][a%d]' % (i, i) for i in range(len(fs))) + 'concat=n=%d:v=1:a=1[v][a]' % len(fs))
+    out = Path(a.out); run(['ffmpeg', '-nostdin', '-y', *inp, '-filter_complex', ';'.join(f), '-map', '[v]', '-map', '[a]', *ENC, '-c:a', 'aac', '-b:a', '256k', out])
+    print('Біріктірілді: %s | %.1f с' % (out, probe(out)['dur']))
+
+
+CLEAN = 'highpass=f=80,afftdn=nr=14:nf=-32:tn=1,'        # шуды азайту
+
+
+def loud(base, pre=''):
     """Дауысты -10 LUFS шамасына жеткізетін сүзгі: екі рет өлшеп, күшейтеді."""
     gain, f = 0.0, ''
     for _ in range(3):
-        f = 'acompressor=threshold=-20dB:ratio=2.5:attack=8:release=160,volume=%.2fdB,alimiter=limit=0.84:level=0' % gain
+        f = pre + 'acompressor=threshold=-20dB:ratio=2.5:attack=8:release=160,volume=%.2fdB,alimiter=limit=0.84:level=0' % gain
         r = run(['ffmpeg', '-nostdin', '-i', base, '-map', '0:a', '-af', f + ',ebur128', '-f', 'null', '-'])
         got = float(re.findall(r'I:\s+(-?[\d.]+) LUFS', r.stderr)[-1])
         if got < -60 or abs(got + 10) < 0.4: break
@@ -901,16 +1090,24 @@ def render(name, draft):
     out = d / 'черновик.mp4' if draft else od / ('%s_v%d.mp4' % (name, v))
     base = d / 'base.mov'
     dur = probe(base)['dur']
-    r = subprocess.Popen(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(base), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE)
+    r = subprocess.Popen(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(base), *grade(plan), '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE)
     own = (d / 'өз дыбысы').exists()                       # оқушы өзі монтаждаған видео: дыбысқа тиіспейміз
-    V = 'anull' if own else loud(base)
-    matte = Matte() if any(l.get('behind') or l.get('base') == 'стикер' or l.get('contour') for l in L) else None
-    au = ['-i', str(base)]; mix = '[1:a]anull[a]' if own else '[1:a]' + V + ',aresample=48000,alimiter=limit=0.8:level=0[a]'
+    cl = CLEAN if plan.get('denoise') else ''
+    V = (cl + 'anull') if own else loud(base, cl)
+    matte = Matte() if needs_matte(L) else None
+    air_track(d, L, matte)
+    for l in L: l['end'] = plan['dur']
+    au = ['-i', str(base)]; mix = '[1:a]' + V + '[a]' if own else '[1:a]' + V + ',aresample=48000,alimiter=limit=0.8:level=0[a]'
     if plan.get('music'):
         au += ['-stream_loop', '-1', '-i', str(ROOT / plan['music']['file'])]
         mix = '[1:a]' + V + ',aresample=48000,asplit[v1][v2];' + ('[2:a]aresample=48000,volume=%s[m];'
                '[m][v2]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=400[mm];'
                '[v1][mm]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.89:level=0[a]') % plan['music'].get('volume', 0.12)
+    if plan.get('sounds'):                                # оқушының өз дыбыстары
+        n0 = au.count('-i') + 1; mix = mix[:-3] + '[a0]'
+        for j, q in enumerate(plan['sounds']):
+            au += ['-i', str(ROOT / q['file'])]; mix += ';[%d:a]aresample=48000,volume=%s,adelay=%d:all=1[z%d]' % (n0 + j, q.get('volume', 0.5), q['s'] * 1000, j)
+        mix += ';[a0]' + ''.join('[z%d]' % j for j in range(len(plan['sounds']))) + 'amix=inputs=%d:duration=first:normalize=0,alimiter=limit=0.89:level=0[a]' % (len(plan['sounds']) + 1)
     size = ['-vf', 'scale=540:960'] if draft else []
     q = ['-crf', '28' if draft else '18', '-maxrate', '10M', '-bufsize', '20M']
     w = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '%dx%d' % (W, H), '-r', str(FPS), '-i', '-',
@@ -950,7 +1147,9 @@ def words_of(audio_src, d, a):
 def prep(a):
     src = Path(a.video).resolve(); name = src.stem; d = work(name)
     info = probe(src)
-    if not info['audio']: sys.exit('Видеода дыбыс жоқ.')
+    if a.no_speech or not info['audio']:                    # сөзсіз видео: тек кадр, музыка, жазу
+        (d / 'өз дыбысы').touch()
+        save(d / 'сөздер.json', {'src': str(src), 'words': [], 'speed': a.speed}); save(d / 'кесу.json', []); do_cut(name); return
     wav, words = words_of(src, d, a)
     cuts = []
     (d / 'өз дыбысы').unlink(missing_ok=True)
@@ -959,7 +1158,7 @@ def prep(a):
         for s, e in silences(wav, info['dur'], a.pause):
             s2, e2 = (s if s < 0.05 else s + 0.14), (e if e > info['dur'] - 0.05 else e - 0.14)
             if e2 - s2 > 0.2: cuts.append([round(s2, 3), round(e2, 3), 'пауза'])
-    save(d / 'сөздер.json', {'src': str(src), 'words': words}); save(d / 'кесу.json', cuts)
+    save(d / 'сөздер.json', {'src': str(src), 'words': words, 'speed': a.speed}); save(d / 'кесу.json', cuts)
     do_cut(name)
 
 
@@ -982,6 +1181,11 @@ def voice(a):
     inp, f = [], []
     for i, l in enumerate(lay):
         L = round(l['e'] * FPS) / FPS - round(l['s'] * FPS) / FPS
+        if Path(l['file']).suffix.lower() in IMG:          # фото да кадр бола алады
+            from PIL import Image, ImageOps
+            j = d / ('фото%d.jpg' % i); ImageOps.exif_transpose(Image.open(l['file'])).convert('RGB').save(j, quality=95)
+            inp += ['-loop', '1', '-framerate', str(FPS), '-t', '%.4f' % L, '-i', j]
+            f.append('[%d:v]%s,trim=0:%.4f,setpts=PTS-STARTPTS[v%d]' % (i, vf({'hdr': False}), L, i)); continue
         have = probe(l['file'])['dur'] - l['from']
         if have < L: print('НАЗАР: %s қысқа (%.1f с, керегі %.1f с) — соңғы кадр тұрып қалады.' % (Path(l['file']).name, have, L))
         inp += ['-ss', str(l['from']), '-t', '%.4f' % L, '-i', l['file']]
@@ -1010,11 +1214,13 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest='c', required=True); s.add_parser('check')
     q = s.add_parser('prep'); q.add_argument('video'); q.add_argument('--text'); q.add_argument('--lang', default='kk')
-    q.add_argument('--pause', type=float, default=0.6); q.add_argument('--keep-pauses', action='store_true')
+    q.add_argument('--pause', type=float, default=0.6); q.add_argument('--keep-pauses', action='store_true'); q.add_argument('--no-speech', action='store_true'); q.add_argument('--speed', type=float, default=1)
     q = s.add_parser('voice'); q.add_argument('name'); q.add_argument('--audio', required=True); q.add_argument('--clips', nargs='+', required=True)
     q.add_argument('--text'); q.add_argument('--lang', default='kk')
-    for c in ('cut', 'board', 'render'): q = s.add_parser(c); q.add_argument('name')
+    q = s.add_parser('join'); q.add_argument('out'); q.add_argument('videos', nargs='+')
+    q = s.add_parser('cutout'); q.add_argument('video'); q.add_argument('--clear', action='store_true')
+    for c in ('cut', 'board', 'cover', 'render'): q = s.add_parser(c); q.add_argument('name')
     q.add_argument('--draft', action='store_true')
     a = p.parse_args()
     {'check': check, 'prep': lambda: prep(a), 'voice': lambda: voice(a), 'cut': lambda: do_cut(a.name),
-     'board': lambda: board(a.name), 'render': lambda: render(a.name, a.draft)}[a.c]()
+     'board': lambda: board(a.name), 'cover': lambda: cover(a.name), 'cutout': lambda: cutout(a), 'join': lambda: join(a), 'render': lambda: render(a.name, a.draft)}[a.c]()
