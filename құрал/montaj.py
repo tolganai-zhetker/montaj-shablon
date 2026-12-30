@@ -1207,6 +1207,17 @@ def check():
         except ImportError: print('жоқ:', m); ok = False
     if not (os.environ.get('MONTAJ_MATTE') or (Path(__file__).resolve().parent / 'модель' / 'rvm_mobilenetv3_fp32.onnx').exists()):
         print('жоқ: адамды бөлетін модель'); ok = False
+    if ok and not os.environ.get('MONTAJ_WHISPER_CLI'):      # сөз тану шынымен істей ме: модель жүктелген бе, дыбыс ашыла ма
+        import tempfile, wave
+        try:
+            from faster_whisper import decode_audio, download_model
+            download_model('medium', local_files_only=True)
+            with tempfile.TemporaryDirectory() as t:
+                with wave.open(t + '/a.wav', 'wb') as f: f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000); f.writeframes(bytes(16000))
+                decode_audio(t + '/a.wav')
+        except Exception as e: print('істемейді: сөз тану (субтитр):', str(e)[:200]); ok = False
+    names = [p.parent.name for p in sorted(STYLE_DIR.glob('*/паспорт.md'))]
+    print('Стильдер:', ', '.join(names) if names else 'бос')
     print('БӘРІ ДАЙЫН' if ok else 'ТОЛЫҚ ЕМЕС: bash setup.sh'); sys.exit(0 if ok else 1)
 
 
